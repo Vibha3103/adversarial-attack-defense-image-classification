@@ -1,0 +1,140 @@
+"""
+Generate adversarial pairs from a custom clean image folder.
+
+Usage (examples):
+  python generate_custom_adv_pairs.py --clean_root ./adversarial_dataset/images --attack fgsm --out_tag custom --limit 500
+  python generate_custom_adv_pairs.py --clean_root ./adversarial_dataset/images --attack pgd --eps 8 --alpha 2 --steps 10
+
+Outputs:
+  pix2pix_data/train/<out_tag>/<attack>/adv/*.png
+  pix2pix_data/train/<out_tag>/<attack>/clean/*.png
+  pix2pix_data/train/<out_tag>/<attack>/pairs_map.csv
+
+Notes:
+- Uses torchvision ResNet18 (ImageNet weights) as the target classifier.
+- Images are resized to IMG_SIZE (default 256) and saved as PNG.
+- eps/alpha are specified in 1/255 units for convenience (e.g., eps=8 means 8/255).
+"""
+from __future__ import annotations
+import argparse
+from pathlib import Path
+import csv
+
+import torch
+import torchvision
+from torchvision import transforms
+import torchvision.utils as vutils
+from PIL import Image
+
+try:
+    import torchattacks
+except Exception as e:
+    raise RuntimeError(
+        "Please install torchattacks: pip install torchattacks or pip install git+https://github.com/Harry24k/adversarial-attacks-pytorch.git"
+    ) from e
+
+
+def list_images(root: Path):
+    exts = {".png", ".jpg", ".jpeg", ".bmp", ".webp"}
+    return [p for p in root.rglob("*") if p.suffix.lower() in exts]
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Generate adversarial pairs from custom images")
+    parser.add_argument("--clean_root", type=str, required=True, help="Root folder containing clean images (recursively)")
+    parser.add_argument("--attack", type=str, default="fgsm", choices=["fgsm","pgd","bim"], help="Attack type")
+    parser.add_argument("--out_tag", type=str, default="custom", help="Subfolder name under pix2pix_data/train for outputs")
+    parser.add_argument("--limit", type=int, default=0, help="Optional max number of images to process (0 = all)")
+    parser.add_argument("--img_size", type=int, default=256, help="Saved image size")
+    parser.add_argument("--eps", type=float, default=8, help="epsilon in 1/255 units (e.g., 8 = 8/255)")
+    parser.add_argument("--alpha", type=float, default=2, help="alpha in 1/255 units for iterative attacks")
+    parser.add_argument("--steps", type=int, default=10, help="steps for PGD/BIM")
+    args = parser.parse_args()
+
+    DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    clean_root = Path(args.clean_root)
+    if not clean_root.exists():
+        raise SystemExit(f"clean_root not found: {clean_root}")
+
+    # Output structure
+    OUT_ROOT = Path("./pix2pix_data") / "train" / args.out_tag / args.attack
+    ADV_DIR = OUT_ROOT / "adv"
+    CLEAN_DIR = OUT_ROOT / "clean"
+    ADV_DIR.mkdir(parents=True, exist_ok=True)
+    CLEAN_DIR.mkdir(parents=True, exist_ok=True)
+
+    # Transforms (save pipeline -> [0,1])
+    save_transform = transforms.Compose([
+        transforms.Resize((args.img_size, args.img_size)),
+        transforms.ToTensor(),
+    ])
+
+    # Model input normalization
+    IMAGENET_MEAN = [0.485, 0.456, 0.406]
+    IMAGENET_STD = [0.229, 0.224, 0.225]
+    model_transform = transforms.Compose([
+        transforms.Resize((args.img_size, args.img_size)),
+        transforms.ToTensor(),
+        transforms.Normalize(mean=IMAGENET_MEAN, std=IMAGENET_STD),
+    ])
+
+    # Classifier
+    weights = torchvision.models.ResNet18_Weights.IMAGENET1K_V1
+    clf = torchvision.models.resnet18(weights=weights).to(DEVICE).eval()
+
+    # Attack objects (eps/alpha converted to [0,1])
+    eps = args.eps / 255.0
+    alpha = args.alpha / 255.0
+    if args.attack == "fgsm":
+        atk = torchattacks.FGSM(clf, eps=eps)
+    elif args.attack == "pgd":
+        atk = torchattacks.PGD(clf, eps=eps, alpha=alpha, steps=args.steps)
+    else:
+        atk = torchattacks.BIM(clf, eps=eps, alpha=alpha, steps=args.steps)
+
+    # Enumerate images
+    all_imgs = list_images(clean_root)
+    if len(all_imgs) == 0:
+        raise SystemExit(f"No images found under: {clean_root}")
+    if args.limit > 0:
+        all_imgs = all_imgs[: args.limit]
+
+    # CSV mapping
+    csv_path = OUT_ROOT / "pairs_map.csv"
+    with open(csv_path, "w", newline="") as cf:
+        writer = csv.writer(cf)
+        writer.writerow(["index", "clean_path", "adv_path", "attack", "eps(1/255)"])  # header
+
+    # Mean/std tensors for denorm
+    mean = torch.tensor(IMAGENET_MEAN, device=DEVICE).view(1,3,1,1)
+    std = torch.tensor(IMAGENET_STD, device=DEVICE).view(1,3,1,1)
+
+    for idx, path in enumerate(all_imgs):
+        img = Image.open(path).convert("RGB")
+        # Save clean
+        clean_tensor = save_transform(img)
+        fname = f"{idx:05d}.png"
+        vutils.save_image(clean_tensor, str(CLEAN_DIR / fname))
+
+        # Build model input
+        x = model_transform(img).unsqueeze(0).to(DEVICE)
+        with torch.no_grad():
+            pred = clf(x).argmax(dim=1)
+        # Generate adversarial (normalized)
+        adv_norm = atk(x, pred)
+        # Denorm to [0,1] and save
+        adv_01 = adv_norm * std + mean
+        adv_01 = adv_01.clamp(0,1)
+        vutils.save_image(adv_01.squeeze(0), str(ADV_DIR / fname))
+
+        # Append CSV
+        with open(csv_path, "a", newline="") as cf:
+            writer = csv.writer(cf)
+            writer.writerow([idx, str(CLEAN_DIR / fname), str(ADV_DIR / fname), args.attack, args.eps])
+
+    print(f"Done. Saved {len(all_imgs)} pairs to: {OUT_ROOT}")
+
+
+if __name__ == "__main__":
+    main()

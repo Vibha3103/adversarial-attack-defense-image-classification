@@ -1,0 +1,116 @@
+# generate_all_attacks.py
+import os
+from pathlib import Path
+import csv
+from tqdm import tqdm
+
+import torch
+import torchvision
+from torchvision import transforms
+import torchvision.utils as vutils
+
+try:
+    import torchattacks
+except Exception as e:
+    raise RuntimeError("Please install torchattacks (pip install torchattacks) or use: pip install git+https://github.com/Harry24k/adversarial-attacks-pytorch.git") from e
+
+# -------- CONFIG --------
+DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+ATTACKS = ["fgsm", "pgd", "bim"]      # attacks to generate
+EPS = 8/255.0                         # perturbation magnitude
+ALPHA = 2/255.0                       # step size for iterative attacks
+STEPS = 10                            # iterations for PGD/BIM
+N_SAVE = 100                          # number of pairs to generate (increase for full dataset)
+IMG_SIZE = 256                        # saved image size (use 256 for unet_256)
+OUT_ROOT = Path("./pix2pix_data")     # base output
+CLEAN_DIR = OUT_ROOT / "train" / "clean"
+# ------------------------
+
+# create directories
+(CLEAN_DIR).mkdir(parents=True, exist_ok=True)
+for atk in ATTACKS:
+    (OUT_ROOT / "train" / atk / "adv").mkdir(parents=True, exist_ok=True)
+    (OUT_ROOT / "train" / atk / "clean").mkdir(parents=True, exist_ok=True)
+    # CSV per attack
+    (OUT_ROOT / "train" / atk / "pairs_map.csv").parent.mkdir(parents=True, exist_ok=True)
+
+# transforms
+save_transform = transforms.Compose([transforms.Resize((IMG_SIZE, IMG_SIZE)), transforms.ToTensor()])
+norm_transform = transforms.Compose([
+    transforms.Resize((IMG_SIZE, IMG_SIZE)),
+    transforms.ToTensor(),
+    transforms.Normalize(mean=[0.485,0.456,0.406], std=[0.229,0.224,0.225])
+])
+
+# load CIFAR-10 (pixel tensors)
+dataset = torchvision.datasets.CIFAR10(root="./data", train=True, download=True, transform=save_transform)
+loader_pix = torch.utils.data.DataLoader(dataset, batch_size=1, shuffle=False)
+
+# load model for attack (ImageNet pretrained)
+clf = torchvision.models.resnet18(weights=torchvision.models.ResNet18_Weights.IMAGENET1K_V1).to(DEVICE).eval()
+
+# build attack objects
+atk_objs = {
+    "fgsm": torchattacks.FGSM(clf, eps=EPS),
+    "pgd":  torchattacks.PGD(clf, eps=EPS, alpha=ALPHA, steps=STEPS),
+    "bim":  torchattacks.BIM(clf, eps=EPS, alpha=ALPHA, steps=STEPS),
+}
+
+# model-input loader (normalized) - same order/indices assumed (we iterate both loaders in parallel)
+model_dataset = torchvision.datasets.CIFAR10(root="./data", train=True, download=False, transform=norm_transform)
+loader_norm = torch.utils.data.DataLoader(model_dataset, batch_size=1, shuffle=False)
+
+# helper to denormalize and save normalized adv tensors
+mean = torch.tensor([0.485,0.456,0.406], device=DEVICE).view(3,1,1)
+std  = torch.tensor([0.229,0.224,0.225], device=DEVICE).view(3,1,1)
+def denorm_and_save(t_norm, out_path):
+    t = t_norm.clone().detach().to(DEVICE)
+    t = t * std + mean
+    t = t.clamp(0,1)
+    vutils.save_image(t, str(out_path))
+
+# create clean images once (they will be copied to each attack-clean folder)
+print("Saving clean images...")
+idx = 0
+for pix, _ in tqdm(loader_pix, total=min(N_SAVE, len(loader_pix))):
+    if idx >= N_SAVE: break
+    fname = f"{idx:05d}.png"
+    vutils.save_image(pix.squeeze(0), str(CLEAN_DIR / fname))
+    # copy to each attack's clean folder
+    for atk in ATTACKS:
+        dst = OUT_ROOT / "train" / atk / "clean" / fname
+        dst.write_bytes((CLEAN_DIR / fname).read_bytes())
+    idx += 1
+print("Saved clean images:", idx)
+
+# Now generate adversarial images for each attack
+print("Generating adversarial images for attacks:", ATTACKS)
+idx = 0
+# iterate normalized loader in same order
+for (x_norm, label) in tqdm(loader_norm, total=min(N_SAVE, len(loader_norm))):
+    if idx >= N_SAVE: break
+    x_norm = x_norm.to(DEVICE)
+    # predicted label by classifier (untargeted)
+    with torch.no_grad():
+        logits = clf(x_norm)
+        pred = torch.argmax(logits, dim=1).to(DEVICE)
+
+    for atk_name in ATTACKS:
+        atk = atk_objs[atk_name]
+        try:
+            adv_norm = atk(x_norm, pred)   # many torchattacks use (x,y)
+        except Exception:
+            adv_norm = atk(x_norm, pred.to(DEVICE))
+
+        out_adv_path = OUT_ROOT / "train" / atk_name / "adv" / f"{idx:05d}.png"
+        denorm_and_save(adv_norm.squeeze(0), out_adv_path)
+
+        # write CSV map row
+        csv_path = OUT_ROOT / "train" / atk_name / "pairs_map.csv"
+        with open(csv_path, "a", newline="") as cf:
+            writer = csv.writer(cf)
+            writer.writerow([idx, str(CLEAN_DIR / f"{idx:05d}.png"), str(out_adv_path), atk_name, EPS])
+    idx += 1
+
+print("Done. Generated", idx, "adv images per attack.")
+print("Folders created under:", OUT_ROOT / "train")
